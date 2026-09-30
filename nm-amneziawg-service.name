@@ -1,0 +1,5 @@
+[VPN Connection]
+name=amneziawg
+service=org.freedesktop.NetworkManager.amneziawg
+program=/usr/lib/nm-amneziawg-service
+supports-multiple-connections=true

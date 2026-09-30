@@ -1,0 +1,186 @@
+#!/usr/bin/python3
+"""NetworkManager VPN service plugin for AmneziaWG.
+
+The connection's vpn.data item "interface" names /etc/amnezia/amneziawg/<interface>.conf.
+The plugin creates the interface and loads its awg settings; addresses, routes, DNS
+and the route to the endpoint are left to NetworkManager. PreUp/PostUp hooks are ignored.
+"""
+
+import argparse
+import ipaddress
+import re
+import signal
+import struct
+import subprocess
+import sys
+
+import gi
+
+gi.require_version("NM", "1.0")
+from gi.repository import GLib, NM  # noqa: E402
+
+SERVICE = "org.freedesktop.NetworkManager.amneziawg"
+CONFIG_DIR = "/etc/amnezia/amneziawg"
+IFNAME_RE = re.compile(r"^[a-zA-Z0-9_=+.-]{1,15}$")
+
+
+def log(msg):
+    print(f"nm-amneziawg-service: {msg}", file=sys.stderr, flush=True)
+
+
+def run(*args, input=None):
+    r = subprocess.run(args, input=input, capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError(f"{' '.join(args)}: {r.stderr.strip()}")
+    return r.stdout
+
+
+def parse_config(path):
+    """Return the [Interface] keys awg-quick handles itself, plus all peers' AllowedIPs."""
+    conf = {"address": [], "dns": [], "mtu": None, "allowed": []}
+    section = None
+    with open(path) as f:
+        for line in f:
+            line = line.split("#", 1)[0].strip()
+            if not line:
+                continue
+            if line.startswith("["):
+                section = line.lower()
+                continue
+            key, _, value = line.partition("=")
+            key = key.strip().lower()
+            values = [v.strip() for v in value.split(",") if v.strip()]
+            if section == "[interface]" and key in ("address", "dns"):
+                conf[key] += values
+            elif section == "[interface]" and key == "mtu":
+                conf["mtu"] = int(value)
+            elif section == "[peer]" and key == "allowedips":
+                conf["allowed"] += [ipaddress.ip_network(v, strict=False) for v in values]
+    return conf
+
+
+def u32(addr):
+    # NM expects IPv4 addresses as in_addr_t, i.e. network byte order.
+    return struct.unpack("=I", addr.packed)[0]
+
+
+def ip_configs(conf):
+    ifaces = [ipaddress.ip_interface(a) for a in conf["address"]]
+    dns, domains = [], []
+    for d in conf["dns"]:
+        try:
+            dns.append(ipaddress.ip_address(d))
+        except ValueError:
+            domains.append(d)
+
+    result = {}
+    for version in (4, 6):
+        addrs = [i for i in ifaces if i.version == version]
+        if not addrs:
+            continue
+        nets = [n for n in conf["allowed"] if n.version == version]
+        default = any(n.prefixlen == 0 for n in nets)
+        routes = [n for n in nets if n.prefixlen != 0]
+        servers = [d for d in dns if d.version == version]
+        cfg = {
+            "prefix": GLib.Variant("u", addrs[0].network.prefixlen),
+            "never-default": GLib.Variant("b", not default),
+        }
+        if version == 4:
+            cfg["address"] = GLib.Variant("u", u32(addrs[0].ip))
+            cfg["dns"] = GLib.Variant("au", [u32(d) for d in servers])
+            cfg["routes"] = GLib.Variant(
+                "aau", [[u32(n.network_address), n.prefixlen, 0, 0] for n in routes])
+        else:
+            cfg["address"] = GLib.Variant("ay", addrs[0].ip.packed)
+            cfg["dns"] = GLib.Variant("aay", [d.packed for d in servers])
+            cfg["routes"] = GLib.Variant(
+                "a(ayuayu)",
+                [(n.network_address.packed, n.prefixlen, bytes(16), 0) for n in routes])
+        if domains:
+            cfg["domains"] = GLib.Variant("as", domains)
+        result[version] = GLib.Variant("a{sv}", cfg)
+    return result
+
+
+def endpoint(ifname):
+    for line in run("awg", "show", ifname, "endpoints").splitlines():
+        _, _, ep = line.partition("\t")
+        if ep and ep != "(none)":
+            return ipaddress.ip_address(ep.rsplit(":", 1)[0].strip("[]"))
+    raise RuntimeError(f"{ifname}: no peer endpoint")
+
+
+class AwgPlugin(NM.VpnServicePlugin):
+    def __init__(self, bus_name):
+        super().__init__(service_name=bus_name, watch_peer=True)
+        self.init(None)
+        self.ifname = None
+
+    def do_connect(self, connection):
+        # Reply to NM first; the config signals must come after Connect returns.
+        name = connection.get_setting_vpn().get_data_item("interface") or ""
+        GLib.idle_add(self.setup, name)
+        return True
+
+    def setup(self, name):
+        try:
+            if not IFNAME_RE.match(name):
+                raise RuntimeError(f"invalid vpn.data interface '{name}'")
+            conf = parse_config(f"{CONFIG_DIR}/{name}.conf")
+            ip = ip_configs(conf)
+            if not ip:
+                raise RuntimeError(f"{name}: no Address in [Interface]")
+
+            run("ip", "link", "add", "dev", name, "type", "amneziawg")
+            self.ifname = name
+            run("awg", "setconf", name, "/dev/stdin", input=run("awg-quick", "strip", name))
+            run("ip", "link", "set", "dev", name, "up")
+
+            gw = endpoint(name)
+            cfg = {
+                "tundev": GLib.Variant("s", name),
+                "has-ip4": GLib.Variant("b", 4 in ip),
+                "has-ip6": GLib.Variant("b", 6 in ip),
+                "gateway": GLib.Variant("u", u32(gw)) if gw.version == 4
+                else GLib.Variant("ay", gw.packed),
+            }
+            if conf["mtu"]:
+                cfg["mtu"] = GLib.Variant("u", conf["mtu"])
+            self.set_config(GLib.Variant("a{sv}", cfg))
+            if 4 in ip:
+                self.set_ip4_config(ip[4])
+            if 6 in ip:
+                self.set_ip6_config(ip[6])
+        except Exception as e:
+            log(f"connect failed: {e}")
+            self.teardown()
+            self.failure(NM.VpnPluginFailure.CONNECT_FAILED)
+        return GLib.SOURCE_REMOVE
+
+    def teardown(self):
+        if self.ifname:
+            subprocess.run(["ip", "link", "del", "dev", self.ifname], capture_output=True)
+            self.ifname = None
+
+    def do_disconnect(self):
+        self.teardown()
+        return True
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--bus-name", default=SERVICE)
+    args, _ = ap.parse_known_args()
+
+    plugin = AwgPlugin(args.bus_name)
+    loop = GLib.MainLoop()
+    plugin.connect("quit", lambda *_: loop.quit())
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, lambda: (loop.quit(), False)[1])
+    loop.run()
+    plugin.teardown()
+
+
+if __name__ == "__main__":
+    main()
