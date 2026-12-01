@@ -15,7 +15,8 @@ routes see [Routing](#routing).
 
 ## Requirements
 
-- `amneziawg-tools` and the kernel module (`amneziawg-dkms` or a prebuilt one)
+- Arch Linux: `make install` builds and installs a pacman package
+- `amneziawg-tools` and the kernel module (`amneziawg-dkms` or a prebuilt one), both from the AUR
 - `networkmanager`, `python-gobject`
 
 ## Install
